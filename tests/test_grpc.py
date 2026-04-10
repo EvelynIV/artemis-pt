@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import asyncio
 import os
+import sys
 import time
+import traceback
 from collections.abc import AsyncIterator
 
 import grpc
@@ -31,7 +33,20 @@ class DashboardState:
         self.feedback: pb2.PitchYawFeedback | None = None
         self.status = "idle"
         self.rpc_error = ""
+        self.final_error = ""
         self.updated_at = time.time()
+
+
+def print_exception(exc: BaseException, *, context: str) -> None:
+    print(f"[error] {context}: {exc!r}", file=sys.stderr)
+    if isinstance(exc, grpc.aio.AioRpcError):
+        print(f"[error] grpc code: {exc.code()}", file=sys.stderr)
+        print(f"[error] grpc details: {exc.details()}", file=sys.stderr)
+        print(
+            f"[error] grpc debug_error_string: {exc.debug_error_string()}",
+            file=sys.stderr,
+        )
+    traceback.print_exc()
 
 
 def format_array_deg(value: np.ndarray | None) -> str:
@@ -264,36 +279,46 @@ async def read_feedback_stream(
     command_finished_at: float | None = None
     index = 0
 
-    async for feedback in call:
-        index += 1
-        dashboard.feedback_index = index
-        dashboard.feedback = feedback
-        dashboard.status = "streaming feedback"
-        dashboard.updated_at = time.time()
-        live.update(render_dashboard(dashboard))
-
-        if observe_limit > 0 and index >= observe_limit:
-            dashboard.status = "observe limit reached"
+    try:
+        async for feedback in call:
+            index += 1
+            dashboard.feedback_index = index
+            dashboard.feedback = feedback
+            dashboard.status = "streaming feedback"
             dashboard.updated_at = time.time()
             live.update(render_dashboard(dashboard))
-            call.cancel()
-            return
 
-        if feedback.is_faulted:
-            dashboard.status = "faulted"
-            dashboard.updated_at = time.time()
-            live.update(render_dashboard(dashboard))
-            return
-
-        if send_done.is_set():
-            if command_finished_at is None:
-                command_finished_at = time.monotonic()
-            elif time.monotonic() - command_finished_at >= observe_after_done_sec:
-                dashboard.status = "observe-after-done timeout"
+            if observe_limit > 0 and index >= observe_limit:
+                dashboard.status = "observe limit reached"
                 dashboard.updated_at = time.time()
                 live.update(render_dashboard(dashboard))
                 call.cancel()
                 return
+
+            if feedback.is_faulted:
+                dashboard.status = "faulted"
+                dashboard.final_error = feedback.last_error or "feedback reported fault"
+                dashboard.updated_at = time.time()
+                live.update(render_dashboard(dashboard))
+                print(
+                    "[error] feedback reported fault: "
+                    f"last_error={feedback.last_error!r}",
+                    file=sys.stderr,
+                )
+                return
+
+            if send_done.is_set():
+                if command_finished_at is None:
+                    command_finished_at = time.monotonic()
+                elif time.monotonic() - command_finished_at >= observe_after_done_sec:
+                    dashboard.status = "observe-after-done timeout"
+                    dashboard.updated_at = time.time()
+                    live.update(render_dashboard(dashboard))
+                    call.cancel()
+                    return
+    except Exception as exc:
+        print_exception(exc, context="read_feedback_stream")
+        raise
 
 
 async def run_client(
@@ -304,6 +329,7 @@ async def run_client(
     segment_duration: float,
     observe_limit: int,
     observe_after_done_sec: float,
+    screen: bool,
 ) -> None:
     commands, interval_sec = build_demo_commands(
         update_hz=update_hz,
@@ -315,7 +341,12 @@ async def run_client(
     dashboard.updated_at = time.time()
     address = f"{host}:{port}"
 
-    with Live(render_dashboard(dashboard), refresh_per_second=10, screen=True) as live:
+    with Live(
+        render_dashboard(dashboard),
+        refresh_per_second=10,
+        screen=screen,
+        transient=False,
+    ) as live:
         async with grpc.aio.insecure_channel(address) as channel:
             stub = pb2_grpc.PitchYawControlServiceStub(channel)
 
@@ -328,6 +359,9 @@ async def run_client(
                         live,
                     ):
                         yield command
+                except Exception as exc:
+                    print_exception(exc, context="request_stream")
+                    raise
                 finally:
                     send_done.set()
 
@@ -344,9 +378,22 @@ async def run_client(
             except grpc.aio.AioRpcError as exc:
                 dashboard.status = "rpc error"
                 dashboard.rpc_error = f"code={exc.code()} details={exc.details()}"
+                dashboard.final_error = dashboard.rpc_error
                 dashboard.updated_at = time.time()
                 live.update(render_dashboard(dashboard))
+                print_exception(exc, context="run_client")
                 raise
+            except Exception as exc:
+                dashboard.status = "unexpected error"
+                dashboard.rpc_error = repr(exc)
+                dashboard.final_error = dashboard.rpc_error
+                dashboard.updated_at = time.time()
+                live.update(render_dashboard(dashboard))
+                print_exception(exc, context="run_client")
+                raise
+
+    if dashboard.final_error:
+        print(f"[final-error] {dashboard.final_error}", file=sys.stderr)
 
 
 def main() -> None:
@@ -354,23 +401,33 @@ def main() -> None:
         description="Send smooth position commands to the gRPC motor driver service.",
     )
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=50051)
+    parser.add_argument("--port", type=int, default=50052)
     parser.add_argument("--update-hz", type=float, default=5.0)
     parser.add_argument("--segment-duration", type=float, default=1.0)
     parser.add_argument("--observe-limit", type=int, default=0)
     parser.add_argument("--observe-after-done", type=float, default=1.0)
+    parser.add_argument(
+        "--screen",
+        action="store_true",
+        help="Use rich alternate-screen TUI. Disabled by default for easier debugging.",
+    )
     args = parser.parse_args()
 
-    asyncio.run(
-        run_client(
-            host=args.host,
-            port=args.port,
-            update_hz=args.update_hz,
-            segment_duration=args.segment_duration,
-            observe_limit=args.observe_limit,
-            observe_after_done_sec=args.observe_after_done,
+    try:
+        asyncio.run(
+            run_client(
+                host=args.host,
+                port=args.port,
+                update_hz=args.update_hz,
+                segment_duration=args.segment_duration,
+                observe_limit=args.observe_limit,
+                observe_after_done_sec=args.observe_after_done,
+                screen=args.screen,
+            )
         )
-    )
+    except Exception as exc:
+        print_exception(exc, context="main")
+        raise
 
 
 if __name__ == "__main__":

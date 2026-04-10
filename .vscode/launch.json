@@ -8,7 +8,7 @@
             "name": "grpc app",
             "type": "debugpy",
             "request": "launch",
-            "program": "src/artemis_pt/command/app.py",
+            "program": "src/artemis_pt/commands/app.py",
             "console": "integratedTerminal",
             "envFile": "${workspaceFolder}/.env",
             "justMyCode": false

@@ -121,7 +121,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description="Send one target per second to the real Dynamixel control loop."
     )
-    parser.add_argument("--device", default="COM9")
+    parser.add_argument("--device", default="/dev/ttyUSB0")
     parser.add_argument("--baudrate", type=int, default=1000000)
     parser.add_argument("--frequency", type=float, default=20.0)
     parser.add_argument("--update-hz", type=float, default=5.0)

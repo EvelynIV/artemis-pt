@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """基于控制环封装的仅位置模式 gRPC 电机驱动服务。"""
 
+import logging
 import threading
 import time
 from concurrent import futures
@@ -23,6 +24,7 @@ from artemis_pt.proto import pitch_yaw_control_pb2_grpc as pb2_grpc
 DEFAULT_GRPC_HOST = "0.0.0.0"
 DEFAULT_GRPC_PORT = 50051
 DEFAULT_GRPC_WORKERS = 4
+logger = logging.getLogger(__name__)
 
 
 class ControlLoopProtocol(Protocol):
@@ -190,9 +192,11 @@ class _RequestReader:
             for request in self._request_iterator:
                 self._loop.submit_target(command_to_position_target(request))
         except StreamRequestError as exc:
+            logger.exception("request stream validation failed: %s", exc)
             self._set_error(exc)
         except Exception as exc:
             if self._context.is_active():
+                logger.exception("request stream failed unexpectedly: %r", exc)
                 self._set_error(
                     StreamRequestError(
                         grpc.StatusCode.UNKNOWN,
@@ -223,7 +227,12 @@ class PositionOnlyPitchYawControlServicer(pb2_grpc.PitchYawControlServiceService
     def StreamControl(self, request_iterator, context):
         """接收位置目标流，并持续返回电机反馈流。"""
 
+        logger.info("StreamControl started from peer=%s", context.peer())
         if not self._stream_lock.acquire(blocking=False):
+            logger.error(
+                "rejecting StreamControl from peer=%s because another stream is active",
+                context.peer(),
+            )
             context.abort(
                 grpc.StatusCode.RESOURCE_EXHAUSTED,
                 "only one active control stream is supported",
@@ -240,16 +249,30 @@ class PositionOnlyPitchYawControlServicer(pb2_grpc.PitchYawControlServiceService
             while context.is_active():
                 error = reader.pop_error()
                 if error is not None:
+                    logger.error(
+                        "request stream error from peer=%s code=%s details=%s",
+                        context.peer(),
+                        error.code,
+                        error.details,
+                    )
                     context.abort(error.code, error.details)
 
                 state = self._loop.get_state()
                 yield build_feedback_message(state)
 
                 if state.worker_error is not None:
+                    logger.error(
+                        "control loop worker error for peer=%s: %s",
+                        context.peer(),
+                        state.worker_error,
+                    )
                     context.abort(grpc.StatusCode.ABORTED, state.worker_error)
 
                 time.sleep(self._feedback_period_sec)
+        except:
+            logger.error("StreamControl failed for peer=%s", context.peer(), exc_info=True)
         finally:
+            logger.info("StreamControl closing for peer=%s", context.peer())
             reader.join(timeout=1.0)
             self._stream_lock.release()
 
