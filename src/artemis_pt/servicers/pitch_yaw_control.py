@@ -244,6 +244,8 @@ class PositionOnlyPitchYawControlServicer(pb2_grpc.PitchYawControlServiceService
             loop=self._loop,
         )
         reader.start()
+        last_logged_loop_error: str | None = None
+        last_logged_worker_error: str | None = None
 
         try:
             while context.is_active():
@@ -258,19 +260,47 @@ class PositionOnlyPitchYawControlServicer(pb2_grpc.PitchYawControlServiceService
                     context.abort(error.code, error.details)
 
                 state = self._loop.get_state()
-                yield build_feedback_message(state)
+                if state.last_error and state.last_error != last_logged_loop_error:
+                    logger.error(
+                        "control loop state error for peer=%s faulted=%s consecutive_error_count=%s last_error=%s",
+                        context.peer(),
+                        state.is_faulted,
+                        state.consecutive_error_count,
+                        state.last_error,
+                    )
+                    last_logged_loop_error = state.last_error
 
-                if state.worker_error is not None:
+                if (
+                    state.worker_error is not None
+                    and state.worker_error != last_logged_worker_error
+                ):
                     logger.error(
                         "control loop worker error for peer=%s: %s",
                         context.peer(),
                         state.worker_error,
                     )
+                    last_logged_worker_error = state.worker_error
+
+                yield build_feedback_message(state)
+
+                if state.worker_error is not None:
                     context.abort(grpc.StatusCode.ABORTED, state.worker_error)
 
                 time.sleep(self._feedback_period_sec)
-        except:
+        except GeneratorExit:
+            if last_logged_worker_error or last_logged_loop_error:
+                logger.info(
+                    "StreamControl closed for peer=%s after prior loop error worker_error=%s last_error=%s",
+                    context.peer(),
+                    last_logged_worker_error,
+                    last_logged_loop_error,
+                )
+            else:
+                logger.info("StreamControl closed by peer=%s", context.peer())
+            raise
+        except Exception:
             logger.error("StreamControl failed for peer=%s", context.peer(), exc_info=True)
+            raise
         finally:
             logger.info("StreamControl closing for peer=%s", context.peer())
             reader.join(timeout=1.0)
