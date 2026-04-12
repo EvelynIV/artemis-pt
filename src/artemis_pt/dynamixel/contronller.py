@@ -20,6 +20,7 @@ ADDR_OPERATING_MODE = 11
 ADDR_MAX_POSITION_LIMIT = 48
 ADDR_MIN_POSITION_LIMIT = 52
 ADDR_TORQUE_ENABLE = 64
+ADDR_PROFILE_VELOCITY = 112
 ADDR_GOAL_POSITION = 116
 ADDR_PRESENT_CURRENT = 126
 ADDR_PRESENT_VELOCITY = 128
@@ -37,6 +38,7 @@ TELEMETRY_LENGTH = ADDR_PRESENT_TEMPERATURE - ADDR_PRESENT_CURRENT + 1
 COUNTS_PER_REV = 4096
 MOTOR1_MIN_POSITION_LIMIT = 1024
 MOTOR1_MAX_POSITION_LIMIT = 2048
+PROFILE_VELOCITY = 88
 
 
 def _split_u32(value: int) -> list[int]:
@@ -126,6 +128,12 @@ class DualDynamixelController:
             for dxl_id in self.config.dxl_ids:
                 self._write1(dxl_id, ADDR_TORQUE_ENABLE, TORQUE_DISABLE, "disable torque")
                 self._write1(dxl_id, ADDR_OPERATING_MODE, POSITION_MODE, "set position mode")
+                self._write4(
+                    dxl_id,
+                    ADDR_PROFILE_VELOCITY,
+                    PROFILE_VELOCITY,
+                    "set profile velocity",
+                )
                 if dxl_id == self.config.dxl_ids[0]:
                     self._write4(
                         dxl_id,
